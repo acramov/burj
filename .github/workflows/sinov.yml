@@ -21,7 +21,7 @@ jobs:
       - name: DeepSeek namunasi
         env:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-        run: python translate.py --sample aries leo
+        run: python translate.py --sample
       - name: Natija
         if: always()
         run: |
