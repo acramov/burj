@@ -55,6 +55,7 @@ SECTIONS = {
     "advice": {"uz": "Kun maslahati", "ru": "Совет дня"},
 }
 SCORE_KEYS = ("love", "luck", "money", "mood")  # sayt va Mini App'dagi foizlar
+SCORE_SPREAD = 4  # model 78 va 82 ni yaxshi ko'radi; burjlar bir xil chiqmasligi uchun
 CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
 DATE_RE = re.compile(
     r"\d{1,2}\s*-?\s*(?:" + "|".join(MONTHS["uz"] + MONTHS["ru"]) + r")|\b20\d\d\b", re.IGNORECASE
@@ -123,8 +124,10 @@ def extract_messages(source: str):
             'Верни JSON: {"mood": [], "love": [], "work": [], "money": [], "advice": [], '
             '"scores": {"love": 0, "luck": 0, "money": 0, "mood": 0}}\n'
             "mood: настроение дня и отношения с людьми. advice: что стоит или не стоит делать.\n"
-            "scores: целые числа 30-97, насколько удачен день по смыслу текста. Ссора или риск: 30-55, "
-            "ровный день или темы нет: 56-75, явная удача: 76-97. Не ставь всем одинаковые числа.\n"
+            "scores: целые числа, насколько удачен день по смыслу текста. 30-45: ссора, потеря, запрет; "
+            "46-58: напряжение, нужна осторожность; 59-70: ровно или темы нет; 71-82: хорошо; "
+            "83-97: редкая удача, прямо обещанная в тексте. Не завышай: если есть и хорошее, и плохое, "
+            "ставь 50-68. Если темы звучат по-разному, числа должны заметно различаться.\n"
             "Если темы в тексте нет, оставь пустой список. Ничего не придумывай. "
             "Не упоминай знак зодиака, даты и дни недели.\n\n"
             f"ТЕКСТ:\n{source}"
@@ -330,7 +333,10 @@ def apply_result(info: dict, points: dict, article: dict, iso: str):
         "translated_char_count": len(text),
         # Yangi maydonlar
         "rewrite_version": REWRITE_VERSION,
-        "scores": {k: points["scores"][k] for k in SCORE_KEYS},
+        "scores": {
+            k: min(97, max(30, points["scores"][k] + random.randint(-SCORE_SPREAD, SCORE_SPREAD)))
+            for k in SCORE_KEYS
+        },
         "uz": uz,
         "ru": ru,
     })
