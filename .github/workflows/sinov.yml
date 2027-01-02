@@ -1,0 +1,29 @@
+name: Sinov (yangi matn)
+
+# Faqat sinov branch'ida ishlaydi. Hech narsa commit qilmaydi.
+on:
+  push:
+    branches: [sinov]
+
+permissions:
+  contents: read
+
+jobs:
+  sample:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install requests
+      - name: DeepSeek namunasi
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: python translate.py --sample aries leo
+      - name: Natija
+        if: always()
+        run: |
+          cat namuna.md
+          cat namuna.md >> "$GITHUB_STEP_SUMMARY"
