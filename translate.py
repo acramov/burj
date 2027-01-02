@@ -54,6 +54,8 @@ SECTIONS = {
     "money": {"uz": "Pul", "ru": "Деньги"},
     "advice": {"uz": "Kun maslahati", "ru": "Совет дня"},
 }
+SCORE_KEYS = ("love", "luck", "money", "mood")  # sayt va Mini App'dagi foizlar
+SCORE_SPREAD = 4  # model 78 va 82 ni yaxshi ko'radi; burjlar bir xil chiqmasligi uchun
 CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
 DATE_RE = re.compile(
     r"\d{1,2}\s*-?\s*(?:" + "|".join(MONTHS["uz"] + MONTHS["ru"]) + r")|\b20\d\d\b", re.IGNORECASE
@@ -106,7 +108,7 @@ def date_label(iso: str, lang: str) -> str:
 def clean(text, lang: str) -> str:
     text = re.sub(r"\s+", " ", str(text or "")).replace("**", "").strip()
     if lang == "uz":
-        text = re.sub(r"([oOgG])['`‘’ʻʼ]", "\\1‘", text)
+        text = re.sub(r"([oOgG])['`‘’ʻʼ]+", "\\1‘", text)
         text = re.sub(r"(?<![oOgG])['`‘ʻʼ]", "’", text)
     return text
 
@@ -119,8 +121,13 @@ def extract_messages(source: str):
         {"role": "user", "content": (
             "Выдели из гороскопа только идеи. Не цитируй: передай каждую мысль другими словами, "
             "3-8 слов на пункт.\n"
-            'Верни JSON: {"mood": [], "love": [], "work": [], "money": [], "advice": []}\n'
+            'Верни JSON: {"mood": [], "love": [], "work": [], "money": [], "advice": [], '
+            '"scores": {"love": 0, "luck": 0, "money": 0, "mood": 0}}\n'
             "mood: настроение дня и отношения с людьми. advice: что стоит или не стоит делать.\n"
+            "scores: целые числа, насколько удачен день по смыслу текста. 30-45: ссора, потеря, запрет; "
+            "46-58: напряжение, нужна осторожность; 59-70: ровно или темы нет; 71-82: хорошо; "
+            "83-97: редкая удача, прямо обещанная в тексте. Не завышай: если есть и хорошее, и плохое, "
+            "ставь 50-68. Если темы звучат по-разному, числа должны заметно различаться.\n"
             "Если темы в тексте нет, оставь пустой список. Ничего не придумывай. "
             "Не упоминай знак зодиака, даты и дни недели.\n\n"
             f"ТЕКСТ:\n{source}"
@@ -129,6 +136,7 @@ def extract_messages(source: str):
 
 
 def write_messages(points: dict, used_headlines: list):
+    ideas = {k: v for k, v in points.items() if k != "scores"}
     wanted = [k for k in ("love", "work", "money") if points.get(k)] + ["advice"]
     shape = {k: "..." for k in ["headline", "intro", *wanted]}
     avoid = "\n".join(f"- {h}" for h in used_headlines[-11:]) or "- (hali yo'q)"
@@ -139,7 +147,7 @@ def write_messages(points: dict, used_headlines: list):
         )},
         {"role": "user", "content": (
             "Quyidagi fikrlar asosida kunlik burj bashoratini ikki tilda YANGIDAN yoz.\n\n"
-            f"FIKRLAR (JSON):\n{json.dumps(points, ensure_ascii=False)}\n\n"
+            f"FIKRLAR (JSON):\n{json.dumps(ideas, ensure_ascii=False)}\n\n"
             "USLUB:\n"
             "- Yaqin do'st maslahat berayotgandek: iliq, aniq, sodda. Qisqa gaplar.\n"
             "- O'zbekchasi jonli so'zlashuvga yaqin adabiy til bo'lsin, ruscha gap qolipini takrorlama.\n"
@@ -165,7 +173,14 @@ def check_points(data):
     if not isinstance(data, dict):
         return "JSON obyekt emas"
     filled = [k for k in ("mood", "love", "work", "money", "advice") if data.get(k)]
-    return None if len(filled) >= 2 else "fikrlar juda kam"
+    if len(filled) < 2:
+        return "fikrlar juda kam"
+    scores = data.get("scores")
+    if not isinstance(scores, dict) or any(
+        type(scores.get(k)) is not int or not 1 <= scores[k] <= 99 for k in SCORE_KEYS
+    ):
+        return "scores noto'g'ri: love, luck, money, mood uchun 30-97 butun son kerak"
+    return None
 
 
 def words(text: str):
@@ -318,6 +333,10 @@ def apply_result(info: dict, points: dict, article: dict, iso: str):
         "translated_char_count": len(text),
         # Yangi maydonlar
         "rewrite_version": REWRITE_VERSION,
+        "scores": {
+            k: min(97, max(30, points["scores"][k] + random.randint(-SCORE_SPREAD, SCORE_SPREAD)))
+            for k in SCORE_KEYS
+        },
         "uz": uz,
         "ru": ru,
     })
@@ -375,7 +394,8 @@ def run_sample(slugs: list):
             continue
         apply_result(info, *result, data["date_for"])
         used.append(info["uz"]["headline"])
-        out.append(f"# {slug}\n\n" + "\n\n".join(info["uz"]["paragraphs"] + ["---"] + info["ru"]["paragraphs"]))
+        scores = ", ".join(f"{k} {v}%" for k, v in info["scores"].items())
+        out.append(f"# {slug}\n\n{scores}\n\n" + "\n\n".join(info["uz"]["paragraphs"] + ["---"] + info["ru"]["paragraphs"]))
     Path("namuna.md").write_text("\n\n\n".join(out) + "\n", encoding="utf-8")
     log.info("Tayyor: namuna.md, %s/%s burj", len(slugs) - len(failed), len(slugs))
     if failed:
