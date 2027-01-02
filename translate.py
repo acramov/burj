@@ -1,70 +1,77 @@
+"""Mail.ru matnidan faqat fikrlarni oladi va o'zbekcha + ruscha YANGI matn yozdiradi.
+
+1-so'rov: ruscha matn -> qisqa fikrlar (munosabat, ish, pul, maslahat).
+2-so'rov: faqat shu fikrlar -> yangi matn. Asl matn bu so'rovga berilmaydi.
+Sanani AI emas, shu kod yozadi (date_for asosida).
+
+Sinov (JSON fayllarga tegmaydi):  python translate.py --sample aries leo
+"""
 import html
 import json
 import logging
 import os
 import random
 import re
+import sys
 import time
-from datetime import date, timedelta, timezone, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-try:
-    import requests
-except ImportError:
-    raise SystemExit("O'rnating: pip install requests")
+import requests
 
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
+MODEL = "deepseek-v4-flash"
+REWRITE_VERSION = 2
+DATE_IN_TEXT = True  # birinchi abzats "2-yanvar, shanba." bilan boshlanadi
 
 OUT_DIR = Path("horo_data")
 LOG_DIR = Path("logs")
 STATE_FILE = Path(".horo_state.json")
-LOG_DIR.mkdir(exist_ok=True)
-
+RAW_BASE = "https://raw.githubusercontent.com/acramov/burj/main/horo_data"
 DAYS = ["yesterday", "today", "tomorrow"]
-ZODIAC_UZ = {
-    "aries": "Qo'y",
-    "taurus": "Buzoq",
-    "gemini": "Egizaklar",
-    "cancer": "Qisqichbaqa",
-    "leo": "Arslon",
-    "virgo": "Sunbula",
-    "libra": "Tarozi",
-    "scorpio": "Chayon",
-    "sagittarius": "O'qotar",
-    "capricorn": "Jadiy",
-    "aquarius": "Qovg'a",
-    "pisces": "Baliq",
-}
 
-MAX_RETRIES = 3
+MAX_RETRIES = 4
 DEFAULT_RETRY_WAIT_SEC = 10
 MAX_RETRY_WAIT_SEC = 120
 REQUEST_TIMEOUT = 180
 SLEEP_BETWEEN_CALLS = (1, 2)
-BATCH_SIZE = 20
-BATCH_PAUSE_SEC = (10, 15)
+COPY_WINDOW = 6  # asl matndan ketma-ket shuncha so'z ko'chirilsa, rad etiladi
 
+MONTHS = {
+    "uz": ["yanvar", "fevral", "mart", "aprel", "may", "iyun", "iyul", "avgust",
+           "sentabr", "oktabr", "noyabr", "dekabr"],
+    "ru": ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
+           "сентября", "октября", "ноября", "декабря"],
+}
+WEEKDAYS = {
+    "uz": ["dushanba", "seshanba", "chorshanba", "payshanba", "juma", "shanba", "yakshanba"],
+    "ru": ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"],
+}
+SECTIONS = {
+    "love": {"uz": "Sevgi", "ru": "Любовь"},
+    "work": {"uz": "Ish", "ru": "Работа"},
+    "money": {"uz": "Pul", "ru": "Деньги"},
+    "advice": {"uz": "Kun maslahati", "ru": "Совет дня"},
+}
 CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
-REFUSAL_MARKERS = [
-    "i cannot",
-    "i can't",
-    "i'm sorry",
-    "as an ai",
-    "i am unable",
-    "cannot assist",
-    "i'm unable",
-]
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.FileHandler(LOG_DIR / "translate.log", encoding="utf-8"),
-        logging.StreamHandler(),
-    ],
+DATE_RE = re.compile(
+    r"\d{1,2}\s*-?\s*(?:" + "|".join(MONTHS["uz"] + MONTHS["ru"]) + r")|\b20\d\d\b", re.IGNORECASE
 )
+
 log = logging.getLogger("translate")
+
+
+def setup_logging():
+    LOG_DIR.mkdir(exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        handlers=[
+            logging.FileHandler(LOG_DIR / "translate.log", encoding="utf-8"),
+            logging.StreamHandler(),
+        ],
+    )
 
 
 def tashkent_now_iso():
@@ -90,276 +97,313 @@ def save_json(path: Path, data):
     temp_path.replace(path)
 
 
-def normalize_paragraphs(text: str) -> str:
-    if not text:
-        return ""
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.split("\n")]
-    paragraphs = []
-    current = []
-    for line in lines:
-        if line:
-            current.append(line)
-        elif current:
-            paragraphs.append(" ".join(current))
-            current = []
-    if current:
-        paragraphs.append(" ".join(current))
-    return "\n\n".join(paragraphs).strip()
+def date_label(iso: str, lang: str) -> str:
+    d = date.fromisoformat(iso)
+    sep = "-" if lang == "uz" else " "
+    return f"{d.day}{sep}{MONTHS[lang][d.month - 1]}, {WEEKDAYS[lang][d.weekday()]}"
 
 
-def paragraph_count(text: str) -> int:
-    normalized = normalize_paragraphs(text)
-    return 0 if not normalized else len(normalized.split("\n\n"))
+def clean(text, lang: str) -> str:
+    text = re.sub(r"\s+", " ", str(text or "")).replace("**", "").strip()
+    if lang == "uz":
+        text = re.sub(r"([oOgG])['`‘’ʻʼ]", "\\1‘", text)
+        text = re.sub(r"(?<![oOgG])['`‘ʻʼ]", "’", text)
+    return text
 
 
-def translated_html(text: str) -> str:
-    paragraphs = [p.strip() for p in normalize_paragraphs(text).split("\n\n") if p.strip()]
-    return "\n".join(f"<p>{html.escape(p)}</p>" for p in paragraphs)
+# ---------- So'rov matnlari ----------
+
+def extract_messages(source: str):
+    return [
+        {"role": "system", "content": "Ты редактор. Отвечаешь только валидным JSON."},
+        {"role": "user", "content": (
+            "Выдели из гороскопа только идеи. Не цитируй: передай каждую мысль другими словами, "
+            "3-8 слов на пункт.\n"
+            'Верни JSON: {"mood": [], "love": [], "work": [], "money": [], "advice": []}\n'
+            "mood: настроение дня и отношения с людьми. advice: что стоит или не стоит делать.\n"
+            "Если темы в тексте нет, оставь пустой список. Ничего не придумывай. "
+            "Не упоминай знак зодиака, даты и дни недели.\n\n"
+            f"ТЕКСТ:\n{source}"
+        )},
+    ]
 
 
-def validate_translation(original: str, translated: str):
-    if not translated or not translated.strip():
-        return False, "bo'sh javob"
-
-    lower = translated.lower()
-    for marker in REFUSAL_MARKERS:
-        if marker in lower:
-            return False, f"model xato/rad javobini qaytardi: {marker}"
-
-    if translated.strip() == original.strip():
-        return False, "tarjima original bilan bir xil"
-
-    letters = [ch for ch in translated if ch.isalpha()]
-    cyr_count = len(CYRILLIC_RE.findall(translated))
-    if letters and (cyr_count / len(letters)) > 0.10:
-        return False, f"kirill alifbosi ulushi yuqori: {cyr_count}"
-
-    ratio = len(translated) / max(len(original), 1)
-    if ratio < 0.40:
-        return False, f"juda qisqa: {ratio:.2f}"
-    if ratio > 2.50:
-        return False, f"juda uzun: {ratio:.2f}"
-
-    original_paragraphs = paragraph_count(original)
-    translated_paragraphs = paragraph_count(translated)
-    if original_paragraphs > 1 and translated_paragraphs != original_paragraphs:
-        return False, f"abzats soni mos emas: original={original_paragraphs}, tarjima={translated_paragraphs}"
-
-    return True, None
-
-
-def build_prompt(text: str) -> str:
-    # Abzatslarni aniq saqlash uchun har bir abzatsdan keyin bo'sh qator talab qilinadi.
-    return (
-        "Quyidagi rus tilidagi goroskop matnini PROFESSIONAL DARAJADA, tabiiy va ravon O'ZBEK TILIGA tarjima qil.\n\n"
-        "QAT'IY QOIDALAR:\n"
-        "1. FAQAT o'zbek lotin alifbosida yoz. Kirill harflarini ishlatma.\n"
-        "2. Ruscha kalka qilma; ona tilida so'zlashuvchi o'zbek odam yozgandek tabiiy yoz.\n"
-        "3. Mazmun, kayfiyat va barcha faktik tafsilotlarni to'liq saqla. Hech narsa qo'shma yoki olib tashlama.\n"
-        "4. Matndagi ABZATSLAR SONINI VA TARTIBINI O'ZGARTIRMA. Har bir abzats orasida aynan bitta bo'sh qator qoldir (\\n\\n).\n"
-        "5. Raqamlar, vaqtlar, sabablar va munosabatlarni aniq saqla.\n"
-        "6. Burj nomlari quyidagicha bo'ladi: "
-        + ", ".join(f"{k}={v}" for k, v in ZODIAC_UZ.items())
-        + ".\n"
-        "7. Faqat tayyor tarjimani qaytar. Hech qanday izoh, sarlavha yoki 'tarjima:' yozma.\n\n"
-        "TEKSHIR: kirill yo'qmi, abzatslar saqlanganmi, o'zbekcha tabiiy va grammatik jihatdan to'g'rimi.\n\n"
-        f"MATN:\n{text}"
-    )
+def write_messages(points: dict, used_headlines: list):
+    wanted = [k for k in ("love", "work", "money") if points.get(k)] + ["advice"]
+    shape = {k: "..." for k in ["headline", "intro", *wanted]}
+    avoid = "\n".join(f"- {h}" for h in used_headlines[-11:]) or "- (hali yo'q)"
+    return [
+        {"role": "system", "content": (
+            "Sen o'zbek va rus tillarida yozadigan tajribali jurnalistsan. "
+            "Faqat yaroqli JSON qaytarasan."
+        )},
+        {"role": "user", "content": (
+            "Quyidagi fikrlar asosida kunlik burj bashoratini ikki tilda YANGIDAN yoz.\n\n"
+            f"FIKRLAR (JSON):\n{json.dumps(points, ensure_ascii=False)}\n\n"
+            "USLUB:\n"
+            "- Yaqin do'st maslahat berayotgandek: iliq, aniq, sodda. Qisqa gaplar.\n"
+            "- O'zbekchasi jonli so'zlashuvga yaqin adabiy til bo'lsin, ruscha gap qolipini takrorlama.\n"
+            "- O'quvchiga \"siz\" deb murojaat qil.\n"
+            "- Fikrlarda yo'q voqea, raqam yoki va'da qo'shma. Sog'liq haqida yozma.\n"
+            "- Ruschasi o'zbekchaning so'zma-so'z tarjimasi bo'lmasin, lekin ma'nosi bir xil bo'lsin.\n\n"
+            "MAYDONLAR:\n"
+            "- headline: kunning asosiy fikri, 4-9 so'z, oxirida nuqta.\n"
+            "- intro: 2-3 gap.\n"
+            "- love, work, money: har biri 1-2 gap, faqat so'ralganlari.\n"
+            "- advice: bugun qilsa bo'ladigan bitta aniq ish, 1-2 gap.\n\n"
+            "TAQIQ: sana, oy, hafta kuni va burj nomini yozma; emoji, yulduzcha va bo'lim nomini qo'yma. "
+            "uz qismida kirill harfi bo'lmasin.\n\n"
+            f"Bu sarlavhalar bugun ishlatilgan, ularga o'xshatma:\n{avoid}\n\n"
+            f"Aynan shu JSON shaklida qaytar:\n{json.dumps({'uz': shape, 'ru': shape}, ensure_ascii=False)}"
+        )},
+    ]
 
 
-def parse_retry_after(resp):
-    retry_after = resp.headers.get("Retry-After")
-    if retry_after:
-        try:
-            return float(retry_after)
-        except (TypeError, ValueError):
-            pass
+# ---------- Tekshiruv ----------
 
-    try:
-        body = resp.json()
-        msg = str(body.get("error", {}).get("message", ""))
-        for pattern in [
-            r"try again in\s*([\d.]+)\s*s",
-            r"retry after\s*([\d.]+)\s*seconds?",
-            r"after\s*([\d.]+)\s*s",
-        ]:
-            match = re.search(pattern, msg, re.IGNORECASE)
-            if match:
-                return float(match.group(1))
-    except Exception:
-        pass
+def check_points(data):
+    if not isinstance(data, dict):
+        return "JSON obyekt emas"
+    filled = [k for k in ("mood", "love", "work", "money", "advice") if data.get(k)]
+    return None if len(filled) >= 2 else "fikrlar juda kam"
+
+
+def words(text: str):
+    return re.findall(r"\w+", text.lower())
+
+
+def copied_phrase(source: str, text: str):
+    src = words(source)
+    grams = {tuple(src[i:i + COPY_WINDOW]) for i in range(len(src) - COPY_WINDOW + 1)}
+    out = words(text)
+    for i in range(len(out) - COPY_WINDOW + 1):
+        if tuple(out[i:i + COPY_WINDOW]) in grams:
+            return " ".join(out[i:i + COPY_WINDOW])
     return None
 
 
-def call_deepseek(text: str):
-    headers = {
-        "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": "deepseek-v4-flash",
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "Siz professional ruscha-o'zbekcha tarjimonsiz. "
-                    "Matnni tabiiy adabiy o'zbek tiliga tarjima qilasiz va paragraf tuzilishini saqlaysiz."
-                ),
-            },
-            {"role": "user", "content": build_prompt(text)},
-        ],
-        "temperature": 0.2,
-        "thinking": {"type": "disabled"},
-        "max_tokens": max(512, min(8192, len(text) * 3)),
-    }
+def check_article(data, points: dict, source: str):
+    if not isinstance(data, dict):
+        return "JSON obyekt emas"
+    need = ["headline", "intro", "advice"] + [k for k in ("love", "work", "money") if points.get(k)]
+    for lang in ("uz", "ru"):
+        part = data.get(lang)
+        if not isinstance(part, dict):
+            return f"{lang} qismi yo'q"
+        for key in need:
+            if not isinstance(part.get(key), str) or not part[key].strip():
+                return f"{lang}.{key} bo'sh"
+        full = " ".join(part[k] for k in need)
+        if not 180 <= len(full) <= 1600:
+            return f"{lang} uzunligi mos emas: {len(full)} belgi"
+        if DATE_RE.search(full):
+            return f"{lang} ichida sana yozilgan, sana kerak emas"
+        letters = sum(ch.isalpha() for ch in full)
+        cyrillic = len(CYRILLIC_RE.findall(full)) / max(letters, 1)
+        if lang == "uz" and cyrillic > 0:
+            return "uz qismida kirill harfi bor"
+        if lang == "ru" and cyrillic < 0.9:
+            return "ru qismi ruscha emas"
+    phrase = copied_phrase(source, " ".join(data["ru"][k] for k in need))
+    return f"ru asl matndan ko'chirilgan: \"{phrase}\"" if phrase else None
 
+
+# ---------- DeepSeek ----------
+
+def parse_content(content: str):
+    content = re.sub(r"^```(?:json)?\s*|\s*```$", "", (content or "").strip())
+    return json.loads(content)
+
+
+def call_json(messages: list, check, temperature: float, max_tokens: int):
+    """To'g'ri JSON qaytguncha so'raydi; xato sababini modelga qaytarib aytadi."""
+    extra = []
     for attempt in range(1, MAX_RETRIES + 1):
+        backoff = min(DEFAULT_RETRY_WAIT_SEC * (2 ** (attempt - 1)), MAX_RETRY_WAIT_SEC)
         try:
             resp = requests.post(
                 DEEPSEEK_API_URL,
-                headers=headers,
-                json=payload,
+                headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}", "Content-Type": "application/json"},
+                json={
+                    "model": MODEL,
+                    "messages": messages + extra,
+                    "temperature": temperature,
+                    "thinking": {"type": "disabled"},
+                    "response_format": {"type": "json_object"},
+                    "max_tokens": max_tokens,
+                },
                 timeout=REQUEST_TIMEOUT,
             )
-
-            if resp.status_code == 200:
-                data = resp.json()
-                content = data["choices"][0]["message"]["content"].strip()
-                content = normalize_paragraphs(content)
-                valid, reason = validate_translation(text, content)
-                if valid:
-                    return content
-                log.warning("Yaroqsiz tarjima: %s (%s/%s)", reason, attempt, MAX_RETRIES)
-                if attempt < MAX_RETRIES:
-                    time.sleep(2)
-                    continue
-                return None
-
-            if resp.status_code == 429:
-                retry_after = parse_retry_after(resp)
-                wait_sec = min(
-                    retry_after if retry_after is not None else DEFAULT_RETRY_WAIT_SEC * (2 ** (attempt - 1)),
-                    MAX_RETRY_WAIT_SEC,
-                )
-                wait_sec += random.uniform(0, 2)
-                log.warning("429: %.1fs kutish (%s/%s)", wait_sec, attempt, MAX_RETRIES)
-                if attempt < MAX_RETRIES:
-                    time.sleep(wait_sec)
-                    continue
-                return None
-
-            if resp.status_code in (500, 502, 503, 504):
-                wait_sec = min(
-                    DEFAULT_RETRY_WAIT_SEC * (2 ** (attempt - 1)),
-                    MAX_RETRY_WAIT_SEC,
-                )
-                log.warning("Server xatosi %s: %ss kutish", resp.status_code, wait_sec)
-                if attempt < MAX_RETRIES:
-                    time.sleep(wait_sec)
-                    continue
-                return None
-
-            log.error("DeepSeek HTTP %s: %s", resp.status_code, resp.text[:500])
-            return None
-
-        except requests.exceptions.Timeout:
-            wait_sec = min(
-                DEFAULT_RETRY_WAIT_SEC * (2 ** (attempt - 1)),
-                MAX_RETRY_WAIT_SEC,
-            )
-            log.warning("Timeout: %ss kutish", wait_sec)
+        except requests.exceptions.RequestException as exc:
+            log.warning("Tarmoq xatosi: %s (%s/%s)", type(exc).__name__, attempt, MAX_RETRIES)
             if attempt < MAX_RETRIES:
-                time.sleep(wait_sec)
-                continue
-            return None
-        except Exception as exc:
-            log.error("Kutilmagan DeepSeek xatosi: %s", exc)
-            return None
+                time.sleep(backoff)
+            continue
 
+        if resp.status_code == 200:
+            content = ""
+            try:
+                content = resp.json()["choices"][0]["message"]["content"]
+                data = parse_content(content)
+                problem = check(data)
+            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                data, problem = None, f"JSON o'qilmadi: {exc}"
+            if not problem:
+                return data
+            log.warning("Yaroqsiz javob: %s (%s/%s)", problem, attempt, MAX_RETRIES)
+            extra = [
+                {"role": "assistant", "content": content or "{}"},
+                {"role": "user", "content": f"Xato: {problem}. Shuni tuzatib, to'liq JSON'ni qaytadan ber."},
+            ]
+            if attempt < MAX_RETRIES:
+                time.sleep(2)
+            continue
+
+        if resp.status_code == 429 or resp.status_code >= 500:
+            try:
+                wait = min(float(resp.headers.get("Retry-After", backoff)), MAX_RETRY_WAIT_SEC)
+            except ValueError:
+                wait = backoff
+            log.warning("HTTP %s: %.0fs kutish (%s/%s)", resp.status_code, wait, attempt, MAX_RETRIES)
+            if attempt < MAX_RETRIES:
+                time.sleep(wait + random.uniform(0, 2))
+            continue
+
+        log.error("DeepSeek HTTP %s: %s", resp.status_code, resp.text[:300])
+        return None
     return None
 
 
-def translate_day(day: str):
+def rewrite(source: str, used_headlines: list):
+    points = call_json(extract_messages(source), check_points, 0.2, 900)
+    if not points:
+        return None
+    article = call_json(
+        write_messages(points, used_headlines),
+        lambda data: check_article(data, points, source),
+        0.9,
+        2500,
+    )
+    return (points, article) if article else None
+
+
+# ---------- Natijani yig'ish ----------
+
+def build_lang(part: dict, points: dict, iso: str, lang: str) -> dict:
+    headline, intro = clean(part["headline"], lang), clean(part["intro"], lang)
+    sections = [
+        {"key": key, "title": names[lang], "text": clean(part[key], lang)}
+        for key, names in SECTIONS.items()
+        if key == "advice" or points.get(key)
+    ]
+    label = date_label(iso, lang)
+    first = f"{headline} {intro}"
+    if DATE_IN_TEXT:
+        first = f"{label}. {first}"
+    paragraphs = [first] + [f"{s['title']}: {s['text']}" for s in sections]
+    return {"date": label, "headline": headline, "intro": intro, "sections": sections, "paragraphs": paragraphs}
+
+
+def apply_result(info: dict, points: dict, article: dict, iso: str):
+    uz = build_lang(article["uz"], points, iso, "uz")
+    ru = build_lang(article["ru"], points, iso, "ru")
+    text = "\n\n".join(uz["paragraphs"])
+    info.update({
+        # Sayt va bot hozir o'qiydigan maydonlar
+        "translated": text,
+        "translated_paragraphs": uz["paragraphs"],
+        "translated_html": "\n".join(f"<p>{html.escape(p)}</p>" for p in uz["paragraphs"]),
+        "translated_at": tashkent_now_iso(),
+        "translated_via": MODEL,
+        "translated_char_count": len(text),
+        # Yangi maydonlar
+        "rewrite_version": REWRITE_VERSION,
+        "uz": uz,
+        "ru": ru,
+    })
+
+
+def is_done(info: dict) -> bool:
+    return info.get("rewrite_version") == REWRITE_VERSION and bool(info.get("translated_paragraphs"))
+
+
+def rewrite_day(day: str) -> bool:
     path = OUT_DIR / f"{day}.json"
     data = load_json(path, None)
-    if not isinstance(data, dict):
-        log.error("%s topilmadi", path)
+    if not isinstance(data, dict) or not data.get("date_for"):
+        log.error("%s topilmadi yoki sanasi yo'q", path)
         return False
 
-    todo = []
-    cached = 0
-    for slug, info in data.get("zodiacs", {}).items():
-        if info.get("translated") and info.get("translated_paragraphs"):
-            cached += 1
-        elif info.get("text"):
-            todo.append((slug, info))
+    iso = data["date_for"]
+    data["date_uz"], data["date_ru"] = date_label(iso, "uz"), date_label(iso, "ru")
+    zodiacs = data.get("zodiacs", {})
 
-    new_translated = 0
-    for idx, (slug, info) in enumerate(todo, start=1):
-        log.info("%s (%s) tarjima qilinmoqda", info.get("name_ru", slug), slug)
-        result = call_deepseek(info["text"])
-        if result:
-            result = normalize_paragraphs(result)
-            info["translated"] = result
-            info["translated_paragraphs"] = [p for p in result.split("\n\n") if p.strip()]
-            info["translated_html"] = translated_html(result)
-            info["translated_at"] = tashkent_now_iso()
-            info["translated_via"] = "deepseek-v4-flash"
-            info["translated_char_count"] = len(result)
-            new_translated += 1
-            log.info("OK %s", slug)
-        else:
-            log.error("FAIL %s", slug)
-
-        save_json(path, data)
-
-        if idx < len(todo):
-            if idx % BATCH_SIZE == 0:
-                time.sleep(random.uniform(*BATCH_PAUSE_SEC))
+    for round_no in (1, 2):  # yiqilgan burjlar oxirida yana bir marta uriniladi
+        todo = [(s, i) for s, i in zodiacs.items() if not is_done(i) and i.get("text")]
+        for slug, info in todo:
+            used = [i["uz"]["headline"] for i in zodiacs.values() if is_done(i)]
+            result = rewrite(info["text"], used)
+            if result:
+                apply_result(info, *result, iso)
+                log.info("OK %s: %s", slug, info["uz"]["headline"])
             else:
-                time.sleep(random.uniform(*SLEEP_BETWEEN_CALLS))
+                log.error("FAIL %s (%s-urinish)", slug, round_no)
+            save_json(path, data)
+            time.sleep(random.uniform(*SLEEP_BETWEEN_CALLS))
 
-    total = len(data.get("zodiacs", {}))
-    complete = sum(1 for x in data.get("zodiacs", {}).values() if x.get("translated"))
-    log.info("%s: yangi=%s, kesh=%s, jami=%s/%s", day.upper(), new_translated, cached, complete, total)
-    return total > 0 and complete == total
-
-
-def is_bootstrap():
-    state = load_json(STATE_FILE, {"initialized": False, "translation_initialized": False})
-    return not state.get("translation_initialized", False)
+    complete = sum(1 for i in zodiacs.values() if is_done(i))
+    log.info("%s (%s): %s/%s tayyor", day.upper(), data["date_uz"], complete, len(zodiacs))
+    return len(zodiacs) > 0 and complete == len(zodiacs)
 
 
-def mark_translation_initialized():
-    state = load_json(STATE_FILE, {})
-    state["translation_initialized"] = True
-    state["translation_initialized_at"] = tashkent_now_iso()
-    save_json(STATE_FILE, state)
+def run_sample(slugs: list):
+    """Bugungi matnda sinaydi va natijani namuna.md ga yozadi. JSON o'zgarmaydi."""
+    data = load_json(OUT_DIR / "today.json", None)
+    if not data:
+        data = requests.get(f"{RAW_BASE}/today.json", timeout=30).json()
+    slugs = slugs or list(data["zodiacs"])
+    unknown = [s for s in slugs if s not in data["zodiacs"]]
+    if unknown:
+        raise SystemExit(f"Bunday burj yo'q: {', '.join(unknown)}")
+    out, used, failed = [], [], []
+    for slug in slugs:
+        info = dict(data["zodiacs"][slug])
+        result = rewrite(info["text"], used)
+        if not result:
+            failed.append(slug)
+            out.append(f"# {slug}\n\nXATO: matn chiqmadi, yuqoridagi logga qarang.")
+            continue
+        apply_result(info, *result, data["date_for"])
+        used.append(info["uz"]["headline"])
+        out.append(f"# {slug}\n\n" + "\n\n".join(info["uz"]["paragraphs"] + ["---"] + info["ru"]["paragraphs"]))
+    Path("namuna.md").write_text("\n\n\n".join(out) + "\n", encoding="utf-8")
+    log.info("Tayyor: namuna.md, %s/%s burj", len(slugs) - len(failed), len(slugs))
+    if failed:
+        raise SystemExit(1)
 
 
 def main():
+    setup_logging()
     if not DEEPSEEK_API_KEY:
         raise SystemExit("DEEPSEEK_API_KEY topilmadi. GitHub Actions Secret qo'shing.")
 
-    bootstrap = is_bootstrap()
+    if sys.argv[1:2] == ["--sample"]:
+        run_sample(sys.argv[2:])
+        return
+
+    state = load_json(STATE_FILE, {})
+    bootstrap = not state.get("translation_initialized", False)
     targets = DAYS if bootstrap else ["tomorrow"]
+    log.info("Yozish boshlandi: %s", ", ".join(targets))
 
-    log.info("=" * 60)
-    log.info("TRANSLATE ishga tushdi: %s", "3 kun" if bootstrap else "faqat tomorrow")
-
-    all_ok = True
-    for index, day in enumerate(targets):
-        ok = translate_day(day)
-        all_ok = all_ok and ok
-        if index < len(targets) - 1 and ok:
-            time.sleep(random.uniform(5, 10))
-
-    if not all_ok:
+    results = [rewrite_day(day) for day in targets]
+    if not all(results):
         raise SystemExit(1)
 
     if bootstrap:
-        mark_translation_initialized()
+        state["translation_initialized"] = True
+        state["translation_initialized_at"] = tashkent_now_iso()
+        save_json(STATE_FILE, state)
 
 
 if __name__ == "__main__":
